@@ -5,7 +5,7 @@
 # Copyright (c) 2019-2020 Florent Kermarrec <florent@enjoy-digital.fr>
 # SPDX-License-Identifier: BSD-2-Clause
 
-# 1:2 frequency-ratio DDR3 PHY for Lattice's ECP5
+# 1:2 frequency-ratio DDR3 PHY for Lattice's Nexus
 # DDR3: 800 MT/s
 
 from functools import reduce
@@ -41,7 +41,7 @@ class _NexusDDRPHYWriteBitSlip(ConstBitSlip):
 # Lattice Nexus DDR PHY Initialization --------------------------------------------------------------
 
 class NexusDDRPHYInit(Module):
-    def __init__(self):
+    def __init__(self, eclk="sys2x"):
         self.pause = Signal()
         self.stop  = Signal()
         self.delay = Signal(9)
@@ -65,7 +65,7 @@ class NexusDDRPHYInit(Module):
         delay = Signal(9)
         self.specials += Instance("DDRDLL",
             i_RST       = ResetSignal("init"),
-            i_CLKIN     = ClockSignal("sys2x"),
+            i_CLKIN     = ClockSignal(eclk),
             i_UDDCNTL_N = ~update,
             i_FREEZE    = freeze,
             o_CODE      = delay,
@@ -109,7 +109,7 @@ class NexusDDRPHYInit(Module):
             self.move.eq(move),
         ]
 
-# Lattice ECP5 DDR PHY -----------------------------------------------------------------------------
+# Lattice Nexus DDR PHY ----------------------------------------------------------------------------
 
 class NexusDDRPHY(Module, AutoCSR):
     def __init__(self, pads,

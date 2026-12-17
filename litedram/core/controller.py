@@ -23,6 +23,13 @@ class ControllerSettings(Settings):
         cmd_buffer_depth    = 8,              # Depth of the command buffer (number of entries).
         cmd_buffer_buffered = False,          # Enable or disable buffered command mode.
 
+        # Bank machines.
+        nbankmachines       = None,           # Number of bank machines (None: one per bank). Fewer
+                                              # bank machines share them between consecutive banks
+                                              # (power of 2 dividing nbanks, nranks=1): less resources
+                                              # but one open row per bank machine, so less efficiency
+                                              # when accesses alternate between banks.
+
         # Read/Write times (anti-starvation): maximum time (in cycles) the multiplexer keeps issuing
         # reads (resp. writes) while writes (resp. reads) are pending, before switching. Each switch
         # costs a read-to-write or write-to-read turnaround (several cycles), so longer windows give
@@ -40,6 +47,19 @@ class ControllerSettings(Settings):
         refresh_cls         = Refresher,      # Class used for refresh logic.
         refresh_zqcs_freq   = 1e0,            # Frequency of ZQCS (ZQ Calibration Short) commands.
         refresh_postponing  = 1,              # Maximum number of refresh postponements allowed.
+
+        # ODT.
+        with_dynamic_odt    = False,          # Drive ODT only around WRITEs (DDR3, nranks=1) instead
+                                              # of statically: the DRAM termination (RTT_NOM/RTT_WR)
+                                              # is then off during READs, as the JEDEC requires.
+
+        # Streaming: issue consecutive reads/writes back to back when the memory allows it, without
+        # the usual command to command delay (only RPC for now: Address Streaming, a read/write
+        # every 8 tCK sent by the PHY as Serial Packets, the data of the WORDs follow each other).
+        read_streaming      = True,           # Stream the reads.
+        write_streaming     = False,          # Stream the writes. RPC: only for writes of full WORDs
+                                              # (wdata_we all set), since the DRAM only takes the
+                                              # masks of the first and last WORDs of a stream.
 
         # Auto-Precharge.
         with_auto_precharge = True,           # Enable auto-precharge after read/write operations.
@@ -99,16 +119,25 @@ class LiteDRAMController(Module):
             postponing = self.settings.refresh_postponing)
 
         # Bank Machines ----------------------------------------------------------------------------
+        nbankmachines = getattr(self.settings, "nbankmachines", None) or nranks*nbanks
+        if (nbankmachines & (nbankmachines - 1)) or (nranks*nbanks) % nbankmachines:
+            raise ValueError("nbankmachines ({}) must be a power of 2 dividing nranks*nbanks ({}).".format(
+                nbankmachines, nranks*nbanks))
+        if (nbankmachines != nranks*nbanks) and (nranks > 1):
+            raise NotImplementedError("Shared bank machines (nbankmachines) only support nranks=1.")
+        banks_per_bm  = (nranks*nbanks)//nbankmachines
         bank_machines = []
-        for n in range(nranks*nbanks):
+        for n in range(0, nranks*nbanks, banks_per_bm):
             bank_machine = BankMachine(n,
                 address_width = interface.address_width,
                 address_align = address_align,
                 nranks        = nranks,
-                settings      = self.settings)
+                settings      = self.settings,
+                nbanks        = banks_per_bm)
             bank_machines.append(bank_machine)
             self.submodules += bank_machine
-            self.comb += getattr(interface, "bank"+str(n)).connect(bank_machine.req)
+            for i, req in enumerate(bank_machine.reqs):
+                self.comb += getattr(interface, "bank"+str(n+i)).connect(req)
 
         # Multiplexer ------------------------------------------------------------------------------
         self.submodules.multiplexer = Multiplexer(

@@ -50,9 +50,11 @@ floats and the strings `"True"`/`"False"`/`"None"` to the Python values; unknown
 | `cmd_latency` | int | required (A7/K7/V7/US/USP) | Additional command latency added to CL/CWL |
 | `cmd_delay` | int (`< 128`) | `0` | ECP5DDRPHY/GW2DDRPHY/GW5DDRPHY only: command/address delay value |
 | `dm_swap` | bool | `False` | ECP5DDRPHY/GW2DDRPHY/GW5DDRPHY only: swap DM lines 0 and 1 |
+| `cmd_gearing` | `x2`, `x1` | `x2` | ECP5DDRPHY only: CK/address/command output primitives. `x2` (ODDRX2F) needs the left/right banks; `x1` (ODDRX1F, same DRAM timings) also allows the top banks. Experimental |
+| `ck_phase` | int (degrees) | `45` | ECP5DDRPHY with `cmd_gearing: x1`: CK phase from the PLL, after the edge clock input (CK would otherwise come out early). 45 worked from DDR3-300 to DDR3-600 on ECPIX-5 |
 | `dll_off` | bool | `False` | GW2DDRPHY/GW5DDRPHY only: DDR3 DLL-off mode (CL6/CWL6, for DDR clocks <= 125 MHz) |
 | `sdram_rate` | `1:2`, `1:4` | `1:2` | GW5DDRPHY only: PHY frequency ratio (GW2DDRPHY is 1:2) |
-| `with_hpio_vref` | bool | `False` | USPDDRPHY/DDR4 only: per-byte read VREF scan through HPIO_VREF (`rd_vref` CSR) |
+| `with_hpio_vref` | bool | `False` | USPDDRPHY/DDR4 only: per-byte read VREF through HPIO_VREF (`rd_vref` CSR), for a read VREF scan by the init software (not done by the LiteX BIOS yet: the code stays at `hpio_vref_tune`) |
 | `hpio_vref_tune` | int (`0`-`72`) | `31` | Read VREF reset code (58 + 0.5 x code % of VCCO for codes 15-72, 31 = 73.5%) |
 
 ### Frequencies
@@ -64,6 +66,16 @@ floats and the strings `"True"`/`"False"`/`"None"` to the Python values; unknown
 | `sdram_clk_phase` | int (degrees) | `90` | GENSDRPHY with `input_clk_freq`: `sdram_clk` phase relative to `sys_clk` |
 | `iodelay_clk_freq` | float (Hz) | required (A7/K7/V7/US/USP) | IDELAYCTRL reference clock frequency |
 | `init_clk_freq` | float (Hz) | required (ECP5) | ECP5 init clock domain frequency |
+
+**Clock and IO constraints.** The generated constraint files don't constrain the input clock and
+don't set the IO standards or locations of the DRAM pins: the project integrating the core has to.
+- Define `clk` at `input_clk_freq` (at `sys_clk_freq` when `clk` is used directly as `sys_clk`),
+  e.g. `create_clock -period 10.000 [get_ports clk]` for 100 MHz with Vivado. The toolchain then
+  derives the PLL/MMCM output clocks.
+- Take the IO standards, termination and VREF from a `litex-boards` platform with the same FPGA
+  family and memory type.
+- With Vivado, also add the generated `litedram_core.xdc`: it holds the false paths of the core's
+  reset synchronizers.
 
 **SDR clocking.** The SDRAM clock has to be phase-shifted from `sys_clk`, otherwise the reads have
 no margin. There are two modes with `GENSDRPHY`:
@@ -94,12 +106,14 @@ excepted since it expects a Python class).
 |-----|----------------|---------|---------|
 | `cmd_buffer_depth` | int | `8` | Depth of the per-bank command buffers |
 | `cmd_buffer_buffered` | bool | `False` | Buffered (registered) command buffers |
+| `nbankmachines` | int | per bank | Number of bank machines, shared by consecutive banks when lower than the number of banks (power of 2, single rank): fewer resources (DDR3 controller and crossbar: ~1180 LUTs with 8, ~470 with 2), one open row per bank machine |
 | `read_time` | int | `64` | Maximum cycles of reads before switching to writes |
 | `write_time` | int | `32` | Maximum cycles of writes before switching to reads |
 | `with_bandwidth` | bool | `False` | Bandwidth monitoring CSRs |
 | `with_refresh` | bool | `True` | Periodic refresh |
 | `refresh_zqcs_freq` | float | `1e0` | ZQ short calibration frequency (Hz) |
 | `refresh_postponing` | int | `1` | Maximum number of postponed refreshes |
+| `with_dynamic_odt` | bool | `False` | Drive ODT only around writes (DDR3, single rank) instead of statically: DRAM termination off during reads, as JEDEC requires when `rtt_nom`/`rtt_wr` are enabled |
 | `with_auto_precharge` | bool | `True` | Auto-precharge after reads/writes |
 | `address_mapping` | `ROW_BANK_COL` | `ROW_BANK_COL` | Address mapping scheme |
 | `bank_byte_alignment` | int | `0` | Minimum byte distance between consecutive banks (e.g. L2 cache set size) |

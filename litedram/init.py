@@ -56,6 +56,15 @@ def get_write_recovery(phy_settings, timing_settings):
         nwr = timing_settings.tWR*phy_settings.nphases
     return nwr
 
+def get_ddr4_tccd_l(phy_settings, timing_settings):
+    """DDR4 tCCD_L in DRAM clocks, as programmed in MR6: TimingSettings.nCCD (RU(tCCD_L/tCK)) when
+    the module computed it; otherwise tCCD in sys_clk cycles times the number of phases (the spacing
+    the controller enforces, also >= RU(tCCD_L/tCK)). JEDEC minimum: 4 clocks."""
+    nccd = getattr(timing_settings, "nCCD", None)
+    if nccd is None:
+        nccd = 4 if timing_settings.tCCD is None else timing_settings.tCCD*phy_settings.nphases
+    return max(nccd, 4)
+
 def round_up_to_mr_value(value, table, name):
     """Smallest key of a mode register encoding table that is >= value."""
     for key in sorted(table):
@@ -419,6 +428,9 @@ def get_ddr4_phy_init_sequence(phy_settings, timing_settings):
             7: 0b011,
             8: 0b100
         }
+        # tCCD_L in DRAM clocks, rounded up to an encodable value. The controller spaces CAS commands
+        # by tCCD sys_clk cycles (>= tCCD_L), so any programmed value <= that spacing is honored.
+        tccd = round_up_to_mr_value(min(tccd, max(tccd_to_mr6)), tccd_to_mr6, "tCCD_L")
         mr6 = tccd_to_mr6[tccd] << 10
         return mr6
 
@@ -461,7 +473,7 @@ def get_ddr4_phy_init_sequence(phy_settings, timing_settings):
     mr3 = format_mr3(timing_settings.fine_refresh_mode)
     mr4 = 0
     mr5 = (dm << 10)
-    mr6 = format_mr6(4) # FIXME: tCCD
+    mr6 = format_mr6(get_ddr4_tccd_l(phy_settings, timing_settings))
 
     rdimm_init = []
     if phy_settings.is_rdimm:
@@ -956,7 +968,8 @@ def get_sdram_phy_c_header(phy_settings, timing_settings, geom_settings):
     for setting in ["cl", "cwl", "cmd_latency", "cmd_delay"]:
         if getattr(phy_settings, setting, None) is not None:
             r.define(f"SDRAM_PHY_{setting.upper()}", getattr(phy_settings, setting))
-    # Fine CK phase steps per tCK (PHYs that write-level by moving CK, e.g. S7HRDDRPHY).
+    # Fine CK phase steps per tCK (PHYs that write-level by moving CK, e.g. S7DDRPHY with
+    # with_ck_phase_shift).
     if getattr(phy_settings, "ckphase_steps", None) is not None:
         r.define("SDRAM_PHY_CKPHASE_STEPS", phy_settings.ckphase_steps)
 
@@ -987,6 +1000,9 @@ def get_sdram_phy_c_header(phy_settings, timing_settings, geom_settings):
         r.define("SDRAM_PHY_DELAYS", phy_settings.delays)
     if phy_settings.bitslips > 0:
         r.define("SDRAM_PHY_BITSLIPS", phy_settings.bitslips)
+    # Read VREF codes of the PHY (USPDDRPHY with_hpio_vref: ddrphy_rd_vref CSR) for a read VREF
+    # sweep in the calibration software (not done by the LiteX BIOS yet: the read VREF stays at
+    # its reset code).
     if phy_settings.read_vref_codes > 0:
         r.define("SDRAM_PHY_READ_VREF_CAPABLE")
         r.define("SDRAM_PHY_READ_VREF_CODES", phy_settings.read_vref_codes)

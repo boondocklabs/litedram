@@ -181,11 +181,11 @@ class TestMultiplexer(unittest.TestCase):
         dut = MultiplexerDUT()
         run_simulation(dut, main_generator(dut))
 
-    def test_fsm_write_to_read_latency(self):
+    def fsm_write_to_read_latency_test(self, timing_settings=None):
         # Verify the timing of WRITE to READ transition.
         def main_generator(dut):
             write_latency = math.ceil(dut.settings.phy.cwl / dut.settings.phy.nphases)
-            wtr = dut.settings.timing.tWTR + write_latency + dut.settings.timing.tCCD or 0
+            wtr = dut.settings.timing.tWTR + write_latency + (dut.settings.timing.tCCD or 0)
 
             expected = "w" + (wtr - 1) * ">" + "r"
             states   = ""
@@ -209,12 +209,19 @@ class TestMultiplexer(unittest.TestCase):
 
             self.assertEqual(states, expected)
 
-        dut = MultiplexerDUT()
+        dut = MultiplexerDUT(timing_settings=timing_settings)
         generators = [
             main_generator(dut),
             timeout_generator(50),
         ]
         run_simulation(dut, generators)
+
+    def test_fsm_write_to_read_latency(self):
+        self.fsm_write_to_read_latency_test()
+
+    def test_fsm_write_to_read_latency_no_tccd(self):
+        # Without tCCD, tWTR and the write latency must still be applied.
+        self.fsm_write_to_read_latency_test(timing_settings=dict(tCCD=None))
 
     def test_steer_read_correct_phases(self):
         # Check that correct phases are being used during READ.
@@ -242,7 +249,7 @@ class TestMultiplexer(unittest.TestCase):
         ]
         run_simulation(dut, generators)
 
-    def test_steer_write_correct_phases(self):
+    def steer_write_correct_phases_test(self, phy_settings=None):
         # Check that correct phases are being used during WRITE.
         def main_generator(dut):
             yield from dut.bm_drivers[2].write()
@@ -261,14 +268,20 @@ class TestMultiplexer(unittest.TestCase):
                 else:
                     self.assertEqual((yield dut.dfi.phases[phase].bank), 0)
 
-        dut = MultiplexerDUT()
+        dut = MultiplexerDUT(phy_settings=phy_settings)
         generators = [
             main_generator(dut),
             timeout_generator(50),
         ]
         run_simulation(dut, generators)
 
-    def test_single_phase_cmd_req(self):
+    def test_steer_write_correct_phases(self):
+        self.steer_write_correct_phases_test()
+
+    def test_steer_write_correct_phases_rdphase_signal(self):
+        # Read phase as a Signal (runtime configurable), write phase as an int.
+        self.steer_write_correct_phases_test(phy_settings=dict(rdphase=Signal(reset=0)))
+
         # Verify that, for a single phase, commands are sent sequentially.
         def main_generator(dut):
             yield from dut.bm_drivers[2].write()
@@ -359,6 +372,80 @@ class TestMultiplexer(unittest.TestCase):
             timeout_generator(50),
         ]
         run_simulation(dut, generators)
+
+    def test_streaming(self):
+        # RPC Address Streaming: consecutive reads (and writes when enabled) are issued every 2
+        # cycles instead of tCCD, and a command of another type waits for tCCD after the stream.
+        def run(access, controller_settings, check):
+            dut = MultiplexerDUT(
+                controller_settings = controller_settings,
+                phy_settings        = dict(memtype="RPC", nphases=4, rdphase=3, wrphase=3,
+                    read_latency=10, cl=9, cwl=9, databits=16, dfi_databits=4*16),
+                timing_settings     = dict(tCCD=8, tWTR=4))
+            accepts = {2: [], 3: []}
+            def main_generator(dut):
+                yield from getattr(dut.bm_drivers[2], access)()
+                for cycle in range(40):
+                    # A precharge is pending on another bank from cycle 20.
+                    if cycle == 20:
+                        yield from dut.bm_drivers[3].precharge()
+                    for n in accepts:
+                        if (yield dut.bank_machines[n].cmd.ready):
+                            accepts[n].append(cycle)
+                    yield
+                    # Stop the stream.
+                    if len(accepts[2]) == 8:
+                        yield from dut.bm_drivers[2].nop()
+                    if len(accepts[3]) == 1:
+                        yield from dut.bm_drivers[3].nop()
+            run_simulation(dut, [main_generator(dut), timeout_generator(100)])
+            check(accepts)
+
+        def check_stream(accepts):
+            times = accepts[2]
+            self.assertEqual(len(times), 8)
+            self.assertEqual([b - a for a, b in zip(times, times[1:])], [2]*7)
+            # The precharge is not issued during the stream, and tCCD after its last read/write.
+            self.assertEqual(len(accepts[3]), 1)
+            self.assertGreaterEqual(accepts[3][0], times[-1] + 8)
+        def check_no_stream(accepts):
+            # tCCD after a read/write, tPPD (3 cycles) after the precharge.
+            times = sorted(accepts[2] + accepts[3])
+            self.assertGreater(len(accepts[2]), 2)
+            self.assertEqual(len(accepts[3]), 1)
+            for a, b in zip(times, times[1:]):
+                self.assertGreaterEqual(b - a, 3 if a in accepts[3] else 8)
+
+        run("read",  dict(),                                               check_stream)
+        run("read",  dict(read_streaming=False),                         check_no_stream)
+        run("write", dict(),                                               check_no_stream)
+        run("write", dict(write_streaming=True),                         check_stream)
+
+    def test_streaming_ranks(self):
+        # RPC Address Streaming with 2 ranks: a stream stays on its rank (2 cycles between reads of
+        # the same rank, tCCD when the rank changes).
+        dut = MultiplexerDUT(
+            phy_settings    = dict(memtype="RPC", nphases=4, rdphase=3, wrphase=3, nranks=2,
+                read_latency=10, cl=9, cwl=9, databits=16, dfi_databits=4*16),
+            timing_settings = dict(tCCD=8, tWTR=4))
+        nbanks  = len(dut.bank_machines)//2
+        bms     = [1, 2, nbanks + 1] # Two bank machines of rank 0, one of rank 1.
+        accepts = []
+        def main_generator(dut):
+            for n in bms:
+                yield from dut.bm_drivers[n].read()
+            for cycle in range(80):
+                for n in bms:
+                    if (yield dut.bank_machines[n].cmd.ready):
+                        accepts.append((cycle, n//nbanks))
+                yield
+        run_simulation(dut, [main_generator(dut), timeout_generator(200)])
+        gaps = {True: set(), False: set()} # Same rank: gaps.
+        for (c0, r0), (c1, r1) in zip(accepts, accepts[1:]):
+            gaps[r0 == r1].add(c1 - c0)
+        self.assertEqual(gaps[True], {2})
+        self.assertTrue(gaps[False])
+        self.assertGreaterEqual(min(gaps[False]), 8)
 
     def test_fsm_anti_starvation(self):
         # Check that anti-starvation works according to controller settings.

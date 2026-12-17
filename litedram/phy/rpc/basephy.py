@@ -40,10 +40,10 @@ class RPCPads:
     _layout = [
         ("clk_p",  1),
         ("clk_n",  1),
-        ("cs_n",   1),
+        ("cs_n",   1),  # one per rank
         ("dqs_p",  1),  # may be 2 (hardware option; 2-bit DQS strobes DB by bytes: [0:7], [8:15])
         ("dqs_n",  1),  # may be 2
-        ("stb",    1),
+        ("stb",    1),  # one per rank
         ("db",    16),
     ]
 
@@ -60,7 +60,7 @@ class RPCPads:
 
 
 class BasePHY(Module, AutoCSR):
-    def __init__(self, pads, sys_clk_freq, write_ser_latency, read_des_latency, phytype):
+    def __init__(self, pads, sys_clk_freq, write_ser_latency, read_des_latency, phytype, with_bitslip=True, nranks=1):
         # TODO: pads groups for multiple chips
         #  pads = PHYPadsCombiner(pads)
         if not isinstance(pads, RPCPads):
@@ -68,7 +68,12 @@ class BasePHY(Module, AutoCSR):
         self.pads = pads
 
         self.memtype     = memtype     = "RPC"
-        self.nranks      = nranks      = 1
+        # Ranks: DRAMs sharing CLK/DQS/DB, each with its STB and CS#. The first nranks pads are
+        # used; the DRAMs of the others only get the reset sequence, then their STB/CS# are held
+        # high (a DRAM that was configured before, ex by another design, and is left alone can
+        # disturb the bus: after a reset its outputs are open until a MRS).
+        assert 1 <= nranks <= min(len(pads.stb), len(pads.cs_n))
+        self.nranks      = nranks
         self.databits    = databits    = 16
         self.addressbits = addressbits = 12
         self.bankbits    = bankbits    = 2
@@ -87,6 +92,13 @@ class BasePHY(Module, AutoCSR):
         self._reset_fsm  = CSR()
 
         self._burst_stop = CSRStorage(reset=1)
+
+        if nranks > 1:
+            self._rdrank = CSRStorage(max(1, log2_int(nranks)), description=
+                "Rank that answers the reads sent to several ranks (commands from the software): "
+                "only one DRAM can drive DQS/DB.")
+            self._cs_all = CSRStorage(description=
+                "Keep CS# of all the ranks low (debug), instead of only the ranks of the last command.")
 
         # PHY settings -----------------------------------------------------------------------------
         def get_cl(tck):
@@ -184,8 +196,11 @@ class BasePHY(Module, AutoCSR):
         # Signal values (de)serialized during 1 sysclk.
         # These signals must be populated in specific PHY implementations.
         self.clk_1ck_out  = clk_1ck_out  = Signal(2*nphases)
-        self.stb_1ck_out  = stb_1ck_out  = Signal(2*nphases)
-        self.cs_n_1ck_out = cs_n_1ck_out = Signal(2*nphases)
+        self.stb_1ck_out  = stb_1ck_out  = [Signal(2*nphases, name=f"stb{r}_1ck_out")  for r in range(nranks)]
+        self.cs_n_1ck_out = cs_n_1ck_out = [Signal(2*nphases, name=f"cs_n{r}_1ck_out") for r in range(nranks)]
+        # Unused ranks.
+        self.stb_park_1ck_out  = stb_park_1ck_out  = Signal(2*nphases, reset=2**(2*nphases) - 1)
+        self.cs_n_park_1ck_out = cs_n_park_1ck_out = Signal(2*nphases, reset=2**(2*nphases) - 1)
 
         self.dqs_1ck_out = dqs_1ck_out = Signal(2*nphases)
         self.dqs_1ck_in  = dqs_1ck_in  = Signal(2*nphases)
@@ -232,10 +247,25 @@ class BasePHY(Module, AutoCSR):
         # able to meet tCSS, we have to add a delay of 1 more sysclk.
         # list from oldest to newest: dfi[N-1][p0], dfi[N-1][p1], ..., dfi[N][p0], dfi[N][p1], ...
         dfi_adapters = []
+        # Ranks addressed by each command (cs_n of DFI). A read sent to several ranks (software
+        # commands are sent to all the ranks) only goes to the rank of the rdrank CSR: the DRAMs
+        # share DQS/DB.
+        rank_sel = []
         for phase in dfi_hist[2].phases + dfi_hist[1].phases + dfi_hist[0].phases:
             adapter = DFIAdapter(phase)
             self.submodules += adapter
             dfi_adapters.append(adapter)
+            sel = Signal(nranks, reset=2**nranks - 1)
+            rank_sel.append(sel)
+            if nranks > 1:
+                cs = Signal(nranks)
+                self.comb += [
+                    cs.eq(~phase.cs_n),
+                    sel.eq(cs),
+                    If(adapter._is_cmd("RD") & ((cs & (cs - 1)) != 0),
+                        Case(self._rdrank.storage, {r: sel.eq(1 << r) for r in range(nranks)})
+                    )
+                ]
             self.comb += [
                 # We always send one WORD, which consists of 32 bytes.
                 adapter.bc.eq(0),
@@ -243,6 +273,39 @@ class BasePHY(Module, AutoCSR):
                 # (equivalent to self refresh).
                 adapter.ref_op.eq(adapter.REF_OP["FST"]),
             ]
+
+        # Address Streaming -------------------------------------------------------------------------
+        # A read/write Request Packet is followed by Serial Packets on STB (one per 8 tCK = 2
+        # sys_clk, the first one starts with the Request Packet). A Serial Packet can hold the next
+        # read/write (any bank/column of an open row): its data then directly follow the data of
+        # the previous WORD, without the Request Packet, latency and tBESL of a new burst. The PHY
+        # uses this for a read/write that comes exactly 2 sys_clk after a read/write of the same
+        # type (the controller only does this with RPC, see the Multiplexer), and stops the burst
+        # (Burst Stop Serial Packet) when no such command follows.
+        # The 2 sys_clk of command history give the look-ahead: when a command is serialized
+        # (dfi_hist[2]), the next one of the stream is already there (dfi_hist[0]).
+        assert rdphase == wrphase
+        rwphase  = rdphase
+        rw_types = ["RD", "WR"]
+        rw_new   = {t: dfi_adapters[2*nphases + rwphase].is_cmd(t) for t in rw_types}
+        rw_d     = {t: [Signal(name=f"rw_{t.lower()}_d{n}") for n in range(2)] for t in rw_types}
+        for t in rw_types:
+            self.sync += [rw_d[t][0].eq(rw_new[t]), rw_d[t][1].eq(rw_d[t][0])]
+        # A stream stays on its rank (the STB of each rank has its own Serial Packets).
+        rw_rank   = rank_sel[2*nphases + rwphase]
+        rw_rank_d = [Signal(nranks, name=f"rw_rank_d{n}") for n in range(2)]
+        self.sync += [rw_rank_d[0].eq(rw_rank), rw_rank_d[1].eq(rw_rank_d[0])]
+        # stream[n]: the read/write of dfi_hist[n] continues a burst (no Request Packet).
+        self.stream = stream = [Signal(name=f"stream{n}") for n in range(3)]
+        self.comb += stream[0].eq(reduce(or_, [rw_new[t] & rw_d[t][1] for t in rw_types]) & (rw_rank == rw_rank_d[1]))
+        self.sync += [stream[1].eq(stream[0]), stream[2].eq(stream[1])]
+        # Request Packets: all the commands but the ones of a stream.
+        pcmd_valid = []
+        for n, adapter in enumerate(dfi_adapters):
+            if n%nphases == rwphase:
+                pcmd_valid.append(adapter.cmd_valid & ~stream[2 - n//nphases])
+            else:
+                pcmd_valid.append(adapter.cmd_valid)
 
         # Serialize commands to DB pins
         for i in range(databits):
@@ -252,7 +315,7 @@ class BasePHY(Module, AutoCSR):
             self.comb += db_1ck_cmd[i].eq(Cat(*bits))
 
         # Commands go on the 2nd cycle, so use previous DFI
-        self.comb += dq_cmd_en.eq(reduce(or_, [a.cmd_valid for a in dfi_adapters[:nphases]]))
+        self.comb += dq_cmd_en.eq(reduce(or_, pcmd_valid[:nphases]))
 
         # Power Up Reset ---------------------------------------------------------------------------
         # During Power Up, after stabilizing clocks, Power Up Reset must be done. It consists of a
@@ -316,6 +379,28 @@ class BasePHY(Module, AutoCSR):
             ),
             If(self._reset_fsm.wr_stb,
                 NextState("IDLE")
+            ),
+            # A new initialization (ex sdram_init from the BIOS): do the reset sequence again,
+            # with CS# released first as after reset_fsm (on hardware, a reset with CS# kept low
+            # left the DRAM with rare read/write errors).
+            If(dfi_adapters[2*nphases+0].is_cmd("RESET"),
+                NextValue(serial_reset_count, 0),
+                NextValue(self._reset_done.status, 0),
+                NextState("CS_RELEASE")
+            )
+        )
+        cs_release = Signal()
+        fsm.act("CS_RELEASE",
+            cs_release.eq(1),
+            self.reset_timer.wait.eq(1),
+            If(self.reset_timer.done,
+                NextState("CS_HOLD")
+            )
+        )
+        fsm.act("CS_HOLD",
+            self.zqcinit_timer.wait.eq(1),
+            If(self.zqcinit_timer.done,
+                NextState("RESET_RECEIVED")
             )
         )
         fsm.act("UTR_MODE",
@@ -330,39 +415,87 @@ class BasePHY(Module, AutoCSR):
         # STB --------------------------------------------------------------------------------------
         # Currently not sending any serial commands, but the STB pin must be held low for 2 full
         # rate cycles before writing a parallel command to activate the DRAM.
-        stb_bits = []
+        stb_bits = [[] for r in range(nranks)]
 
-        assert self.settings.rdphase == 3
-        read_sent = [Signal(), Signal()]
-        self.comb += read_sent[0].eq(dfi_adapters[3].cmd_valid & (dfi_adapters[3].is_cmd("RD") | dfi_adapters[3].is_cmd("WR")))
-        self.sync += read_sent[1].eq(read_sent[0])
+        # Serial Packet (16 bits, 2 per tCK) that follows each read/write: it starts with the
+        # command (on rwphase, the last phase) and ends 2 sys_clk later.
+        #   Read/Write : 0 1 BA0 BA1 RD CA4 CA5 CA6 CA7 CA8 CA9 x x x x x  (next command of the stream)
+        #   Burst Stop : 0 0 0   1   0  0   x ...                          (no next command)
+        assert rwphase == nphases - 1
+        cur   = dfi_adapters[0*nphases + rwphase] # Command being serialized.
+        nxt   = dfi_adapters[1*nphases + rwphase] # Next command of the stream, 1 sys_clk before it is serialized.
+        rw_s  = Signal() # Read/write being serialized.
+        rw_s1 = Signal() # 1 sys_clk later.
+        rw_s2 = Signal() # 2 sys_clk later.
+        self.comb += rw_s.eq(cur.cmd_valid & cur.is_cmd(rw_types) & cmd_valid)
+        self.sync += [rw_s1.eq(rw_s), rw_s2.eq(rw_s1)]
+        nxt_dfi = dfi_hist[1].phases[rwphase]
+        cur_dfi = dfi_hist[2].phases[rwphase]
+        serial  = Signal(2*nphases, reset=2**(2*nphases) - 1)
+        self.comb += [
+            serial.eq(2**(2*nphases) - 1),
+            # Bits 0-1, with the command.
+            If(rw_s,
+                serial[2*rwphase + 0].eq(0),
+                serial[2*rwphase + 1].eq(stream[0]),
+            ),
+            # Bits 2-9.
+            If(rw_s1,
+                If(stream[1],
+                    serial[0].eq(nxt_dfi.bank[0]),
+                    serial[1].eq(nxt_dfi.bank[1]),
+                    serial[2].eq(nxt.is_cmd("RD")),
+                    serial[3].eq(nxt_dfi.address[4]),
+                    serial[4].eq(nxt_dfi.address[5]),
+                    serial[5].eq(nxt_dfi.address[6]),
+                    serial[6].eq(nxt_dfi.address[7]),
+                    serial[7].eq(nxt_dfi.address[8]),
+                ).Elif(self._burst_stop.storage,
+                    serial[0].eq(0),
+                    serial[1].eq(1),
+                    serial[2].eq(0),
+                    serial[3].eq(0),
+                ).Else(
+                    # Without Burst Stop: NOP (the burst ends with its burst count).
+                    serial[0].eq(1),
+                    serial[1].eq(1),
+                )
+            ),
+            # Bit 10.
+            If(rw_s2 & stream[2],
+                serial[0].eq(cur_dfi.address[9]),
+            ),
+        ]
+        # Without Burst Stop, the first bits of the packet are those of a NOP too.
+        nop_bits = Signal()
+        self.comb += nop_bits.eq(rw_s & ~stream[0] & ~self._burst_stop.storage)
+        # Rank of the Serial Packet: the one of its read/write (the STB of the others stays high).
+        serial_rank   = Signal(nranks)
+        serial_rank_r = Signal(nranks)
+        self.sync += If(rw_s, serial_rank_r.eq(rank_sel[rwphase]))
+        self.comb += If(rw_s, serial_rank.eq(rank_sel[rwphase])).Else(serial_rank.eq(serial_rank_r))
 
-        for p in range(nphases):
+        for r, p in [(r, p) for r in range(nranks) for p in range(nphases)]:
             # Use cmd from current and prev cycle, depending on which phase the command appears on
-            preamble = (dfi_adapters[p+2].cmd_valid | dfi_adapters[p+1].cmd_valid) & cmd_valid
+            preamble = ((pcmd_valid[p+2] & rank_sel[p+2][r]) | (pcmd_valid[p+1] & rank_sel[p+1][r])) & cmd_valid
 
-            # force 000100xxxxxxxxxx after preamble to generate Burst Stop
-            assert self.settings.rdphase == 3
-            burst_stop = {
-                0: [0, 0],
-                1: [0, 1],
-                2: [0, 0],
-                3: [1, 1],
-            }[(p+1)%4]
-            read = read_sent[0] if p == 3 else read_sent[1]
-            burst_stop_zero = [cmd_valid & read & (bs == 0) & self._burst_stop.storage
-                               for bs in burst_stop]
-
-            # We only want to use STB to start parallel commands, serial reset or to send NOPs. NOP
-            # is indicated by the first two bits being high (0b11, and other as "don't care"), so
-            # we can simply hold STB high all the time and reset is zeros for 8 cycles (1 sysclk).
-            # stb_bits += 2 * [~(preamble | stb_reset_seq)]
-            stb_bits += [
-                ~(preamble | stb_reset_seq | burst_stop_zero[0]),
-                ~(preamble | stb_reset_seq | burst_stop_zero[1]),
+            # We use STB to start parallel commands, for the serial reset, for the Serial Packets
+            # of the reads/writes and to send NOPs. NOP is indicated by the first two bits being
+            # high (0b11, and other as "don't care"), so we can simply hold STB high all the time
+            # and reset is zeros for 8 cycles (1 sysclk).
+            stb_bits[r] += [
+                ~(preamble | stb_reset_seq) & (serial[2*p + 0] | nop_bits | ~serial_rank[r]),
+                ~(preamble | stb_reset_seq) & (serial[2*p + 1] | nop_bits | ~serial_rank[r]),
             ]
 
-        self.comb += stb_1ck_out.eq(Cat(*stb_bits))
+        self.comb += [stb_1ck_out[r].eq(Cat(*stb_bits[r])) for r in range(nranks)]
+
+        # Unused ranks: STB of the reset sequence only.
+        stb_park_bits = []
+        for p in range(nphases):
+            preamble = reduce(or_, [pcmd_valid[n] & dfi_adapters[n]._is_cmd("RESET") for n in [p+2, p+1]]) & cmd_valid
+            stb_park_bits += 2*[~(preamble | stb_reset_seq)]
+        self.comb += stb_park_1ck_out.eq(Cat(*stb_park_bits))
 
         # Chip Select ------------------------------------------------------------------------------
         # RPC has quite high required time of CS# low before sending a command (tCSS), this means
@@ -381,8 +514,8 @@ class BasePHY(Module, AutoCSR):
         # FIXME: currently we hold CS low constantly to avoid problems with signal integrity on our board
         # lock CS when DFI sends cs_n=0 only on phase 0 (avoids start condition problems)
         cs_lock = Signal()
-        cs_lock_cond = reduce(and_, [dfi_hist[0].phases[p].cs_n for p in range(1, nphases)])
-        cs_lock_cond = cs_lock_cond & ~dfi_hist[0].p0.cs_n
+        cs_lock_cond = reduce(and_, [dfi_hist[0].phases[p].cs_n == 2**nranks - 1 for p in range(1, nphases)])
+        cs_lock_cond = cs_lock_cond & (dfi_hist[0].p0.cs_n == 0)
         self.sync += If(cs_lock_cond, cs_lock.eq(1)).Elif(self._reset_fsm.wr_stb, cs_lock.eq(0))
 
         _any_cmd_valid = reduce(or_, (a.cmd_valid for a in dfi_adapters))
@@ -390,7 +523,28 @@ class BasePHY(Module, AutoCSR):
             # self.cs_hold.i.eq(cmd_valid & (_any_cmd_valid | cs_burst_hold)),
             # cs.eq(reduce(or_, self.cs_hold.sr)),
             # cs_n_1ck_out.eq(Replicate(~cs, len(cs_n_1ck_out))),
-            cs_n_1ck_out.eq(Replicate(~cs_lock, len(cs_n_1ck_out))),
+        ]
+        # Ranks (see Multi Rank in the datasheet): CS# is low only on the ranks of the last
+        # command (the others do not receive the DB/DQS traffic and do not terminate it). CS# of a
+        # new rank goes low when its command is received (2 sys_clk of command history: at least 1
+        # sys_clk + 2 tCK before its STB preamble, for tCSS), CS# of a rank that is left goes high
+        # 1 sys_clk later (after the Request Packet of a command sent 3 sys_clk earlier, for tCSH;
+        # the controller waits for the end of the bursts before a new Request Packet).
+        cs_active = Signal(nranks, reset=2**nranks - 1)
+        cs_new    = Signal(nranks)
+        if nranks > 1:
+            self.comb += cs_new.eq(reduce(or_, [
+                Replicate(dfi_adapters[2*nphases + p].cmd_valid, nranks) & rank_sel[2*nphases + p]
+                for p in range(nphases)]))
+            self.sync += If(cs_new != 0, cs_active.eq(cs_new))
+        for r in range(nranks):
+            cs_rank = (cs_active[r] | cs_new[r] | self._cs_all.storage) if nranks > 1 else 1
+            self.comb += cs_n_1ck_out[r].eq(Replicate(~(cs_lock & ~cs_release & cs_rank), 2*nphases))
+        # Unused ranks: CS# low for the reset sequence only.
+        in_reset = Signal()
+        self.comb += [
+            in_reset.eq(reduce(or_, [fsm.ongoing(state) for state in ["IDLE", "RESET_RECEIVED", "SERIAL_RESET", "CS_HOLD"]])),
+            cs_n_park_1ck_out.eq(Replicate(~(cs_lock & ~cs_release & in_reset), 2*nphases)),
         ]
 
         # Data IN ----------------------------------------------------------------------------------
@@ -414,9 +568,11 @@ class BasePHY(Module, AutoCSR):
                 1: rbits_2ck[n_1ck:].eq(rbits_1ck),
             })
 
+            # Without bitslip (backends that get the burst already aligned), the bitslip CSRs are
+            # free for another use by the backend.
             bs = BitSlip(len(rbits_2ck), cycles=bitslip_cycles,
-                rst = self.get_rst(i//8, self._rdly_dq_bitslip_rst.wr_stb),
-                slp = self.get_inc(i//8, self._rdly_dq_bitslip.wr_stb),
+                rst = self.get_rst(i//8, self._rdly_dq_bitslip_rst.wr_stb) if with_bitslip else 0,
+                slp = self.get_inc(i//8, self._rdly_dq_bitslip.wr_stb)     if with_bitslip else 0,
             )
             self.submodules += bs
             self.comb += bs.i.eq(rbits_2ck)
@@ -434,8 +590,11 @@ class BasePHY(Module, AutoCSR):
 
         # Before sending the actual data we have to send 2 32-bit data masks (4 DDR cycles). In the
         # mask each 0 bit means "write byte" and 1 means "mask byte". The 1st 32-bits mask the first
-        # data WORD (32 bytes), and the 2nd 32-bits mask the last data WORD. Because we always send
-        # 1 WORD of data (BC=0), we don't care about the 2nd mask (can send 1).
+        # data WORD (32 bytes), and the 2nd 32-bits mask the last data WORD of the burst. The masks
+        # are only sent before the first WORD: the mask of the first WORD is sent twice (it is
+        # also the last WORD without stream), so the next WORDs of a stream are either fully
+        # written or get the mask of the first one (last WORD). The controller must then only
+        # stream writes of full WORDs.
         #
         # Write data
         # DFI valid:  xxxxxxxxxxxxxxxxxx
@@ -473,8 +632,8 @@ class BasePHY(Module, AutoCSR):
                 Constant(0),                                    # phase 1
                 dfi_hist[0].phases[i//8 + 0].wrdata_mask[i%8],  # WL-2
                 dfi_hist[0].phases[i//8 + 2].wrdata_mask[i%8],  # WL-2
-                Constant(1),                                    # WL-1
-                Constant(1),                                    # WL-1
+                dfi_hist[0].phases[i//8 + 0].wrdata_mask[i%8],  # WL-1
+                dfi_hist[0].phases[i//8 + 2].wrdata_mask[i%8],  # WL-1
             ]
             self.comb += db_1ck_mask[i].eq(Cat(*mask))
 
@@ -510,7 +669,7 @@ class BasePHY(Module, AutoCSR):
             )
         any_phase_valid = 0
         for p in range(nphases):
-            phase_valid = dfi_adapters[p].cmd_valid | dfi_adapters[nphases+p].cmd_valid
+            phase_valid = pcmd_valid[p] | pcmd_valid[nphases+p]
             pattern_cases = \
                 If(phase_valid,
                     pattern_2ck[0].eq(phase_patterns[p][0]),
@@ -537,7 +696,10 @@ class BasePHY(Module, AutoCSR):
         self.submodules.wrdata_en = wrdata_en = ShiftRegister(self.settings.write_latency + 2 + 1)
         self.comb += wrdata_en.i.eq(dfi.phases[self.settings.wrphase].wrdata_en & cmd_valid)
         # DQS Preamble and data mask are transmitted 1 cycle before data, then 2 cycles of data
-        self.comb += dq_mask_en.eq(wrdata_en[write_latency])
+        # (not for the next WORDs of a stream: their data directly follow the previous ones)
+        self.submodules.wrdata_stream = wrdata_stream = ShiftRegister(self.settings.write_latency + 1)
+        self.comb += wrdata_stream.i.eq(stream[0])
+        self.comb += dq_mask_en.eq(wrdata_en[write_latency] & ~wrdata_stream[write_latency])
         self.comb += dq_data_en.eq(wrdata_en[write_latency + 1] | wrdata_en[write_latency + 2])
         # Hold CS# low until end of write burst (use a latch as there can only be 1 write at a time)
 
@@ -561,11 +723,14 @@ class BasePHY(Module, AutoCSR):
 
     def do_finalize(self):
         self.do_clock_serialization(self.clk_1ck_out, self.pads.clk_p, self.pads.clk_n)
-        self.do_stb_serialization(self.stb_1ck_out, self.pads.stb)
+        # One STB and one CS# per rank (unused ranks: reset sequence only).
+        for r in range(len(self.pads.stb)):
+            self.do_stb_serialization(self.stb_1ck_out[r] if r < self.nranks else self.stb_park_1ck_out, self.pads.stb[r])
         self.do_dqs_serialization(self.dqs_1ck_out, self.dqs_1ck_in, self.dqs_oe,
                                   self.pads.dqs_p, self.pads.dqs_n)
         self.do_db_serialization(self.db_1ck_out, self.db_1ck_in, self.db_oe, self.pads.db)
-        self.do_cs_serialization(self.cs_n_1ck_out, self.pads.cs_n)
+        for r in range(len(self.pads.cs_n)):
+            self.do_cs_serialization(self.cs_n_1ck_out[r] if r < self.nranks else self.cs_n_park_1ck_out, self.pads.cs_n[r])
 
     # I/O implementation ---------------------------------------------------------------------------
 

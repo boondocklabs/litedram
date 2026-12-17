@@ -152,9 +152,10 @@ class _LiteDRAMBISTGenerator(Module):
         self.comb += data_gen.random_enable.eq(self.random_data)
         self.comb += addr_gen.random_enable.eq(self.random_addr)
 
-        # mask random address to the range <base, end), range size must be power of 2
+        # mask random address to the range <base, end), range size must be power of 2. base/end are
+        # in bytes and the random address is a port word offset: mask with the range size in words.
         addr_mask = Signal(awidth)
-        self.comb += addr_mask.eq((self.end - self.base) - 1)
+        self.comb += addr_mask.eq(((self.end - self.base) >> ashift) - 1)
 
         # DMA --------------------------------------------------------------------------------------
         dma = LiteDRAMDMAWriter(dram_port)
@@ -220,6 +221,12 @@ class _LiteDRAMBISTGenerator(Module):
 
 @ResetInserter()
 class _LiteDRAMPatternGenerator(Module):
+    """Write a fixed pattern to DRAM.
+
+    `init` is a list of `(address, data)`, one per write, in this order. Unlike the BIST
+    `base`/`end`/`length` (in bytes), the address is in `dram_port` words (`dram_port.data_width`
+    bits each) and the data is a full port word.
+    """
     def __init__(self, dram_port, init=[]):
         ashift, awidth = get_ashift_awidth(dram_port)
         self.start  = Signal()
@@ -309,13 +316,13 @@ class LiteDRAMBISTGenerator(Module, AutoCSR):
         The module has completed writing the pattern.
 
     base : in
-        DRAM address to start from.
+        DRAM byte address to start from (aligned to the port data width).
 
     end : in
-        Max DRAM address.
+        Max DRAM byte address.
 
     length : in
-        Number of DRAM words to write.
+        Number of bytes to write (a multiple of the port data width in bytes).
 
     random_data : in
         Enable random data (LFSR)
@@ -425,7 +432,7 @@ class LiteDRAMBISTGenerator(Module, AutoCSR):
 
 @ResetInserter()
 class _LiteDRAMBISTChecker(Module, AutoCSR):
-    def __init__(self, dram_port):
+    def __init__(self, dram_port, fifo_depth=16):
         ashift, awidth = get_ashift_awidth(dram_port)
         self.start       = Signal()
         self.done        = Signal()
@@ -449,12 +456,13 @@ class _LiteDRAMBISTChecker(Module, AutoCSR):
         self.comb += data_gen.random_enable.eq(self.random_data)
         self.comb += addr_gen.random_enable.eq(self.random_addr)
 
-        # mask random address to the range <base, end), range size must be power of 2
+        # mask random address to the range <base, end), range size must be power of 2. base/end are
+        # in bytes and the random address is a port word offset: mask with the range size in words.
         addr_mask = Signal(awidth)
-        self.comb += addr_mask.eq((self.end - self.base) - 1)
+        self.comb += addr_mask.eq(((self.end - self.base) >> ashift) - 1)
 
         # DMA --------------------------------------------------------------------------------------
-        dma = LiteDRAMDMAReader(dram_port)
+        dma = LiteDRAMDMAReader(dram_port, fifo_depth=fifo_depth)
         self.submodules += dma
 
         # Address FSM ------------------------------------------------------------------------------
@@ -534,6 +542,12 @@ class _LiteDRAMBISTChecker(Module, AutoCSR):
 
 @ResetInserter()
 class _LiteDRAMPatternChecker(Module, AutoCSR):
+    """Read a fixed pattern from DRAM and count the mismatches.
+
+    `init` is a list of `(address, data)`, one per read, in this order. Unlike the BIST
+    `base`/`end`/`length` (in bytes), the address is in `dram_port` words (`dram_port.data_width`
+    bits each) and the data is the expected full port word.
+    """
     def __init__(self, dram_port, init=[]):
         ashift, awidth = get_ashift_awidth(dram_port)
         self.start  = Signal()
@@ -647,6 +661,14 @@ class _LiteDRAMPatternChecker(Module, AutoCSR):
 class LiteDRAMBISTChecker(Module, AutoCSR):
     """DRAM memory pattern checker.
 
+    Parameters
+    ----------
+    dram_port : port
+        Port on the DRAM memory controller to read from (Native or AXI).
+
+    fifo_depth : int
+        How many read requests can be outstanding at once (depth of the DMA reader FIFOs).
+
     Attributes
     ----------
     reset : in
@@ -658,11 +680,11 @@ class LiteDRAMBISTChecker(Module, AutoCSR):
         The module has completed checking
 
     base : in
-        DRAM address to start from.
+        DRAM byte address to start from (aligned to the port data width).
     end : in
-        Max DRAM address.
+        Max DRAM byte address.
     length : in
-        Number of DRAM words to check.
+        Number of bytes to check (a multiple of the port data width in bytes).
 
     random_data : in
         Enable random data (LFSR)
@@ -675,7 +697,7 @@ class LiteDRAMBISTChecker(Module, AutoCSR):
     errors : out
         Number of DRAM words which don't match.
     """
-    def __init__(self, dram_port):
+    def __init__(self, dram_port, fifo_depth=16):
         ashift, awidth = get_ashift_awidth(dram_port)
         self.reset       = CSR()
         self.start       = CSR()
@@ -694,7 +716,7 @@ class LiteDRAMBISTChecker(Module, AutoCSR):
 
         clock_domain = dram_port.clock_domain
 
-        core = _LiteDRAMBISTChecker(dram_port)
+        core = _LiteDRAMBISTChecker(dram_port, fifo_depth=fifo_depth)
         core = ClockDomainsRenamer(clock_domain)(core)
         self.submodules.core = core
 

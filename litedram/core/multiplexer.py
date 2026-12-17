@@ -17,7 +17,7 @@ from migen.genlib.roundrobin import *
 from migen.genlib.coding import Decoder
 
 from litex.soc.interconnect import stream
-from litex.soc.interconnect.csr import AutoCSR
+from litex.soc.interconnect.csr import AutoCSR, CSRStorage, CSRField
 
 from litedram.common import *
 from litedram.core.bandwidth import Bandwidth
@@ -73,7 +73,7 @@ class _CommandChooser(Module):
             self.comb += valids[i].eq(request.valid & (command | read | write))
 
 
-        arbiter = RoundRobin(n, SP_CE)
+        self.arbiter = arbiter = RoundRobin(n, SP_CE)
         self.submodules += arbiter
         selected = [arbiter.grant == i for i in range(n)]
         granted = Signal(n)
@@ -130,6 +130,9 @@ class _Steerer(Module):
         always considered invalid (because of lack of the `valid` attribute).
     dfi : dfi.Interface
         DFI interface connected to PHY
+    odt_hold : int or None
+        None: ODT statically asserted on all the ranks. Otherwise (single rank): ODT asserted with
+        each WRITE command and held for odt_hold DRAM clocks (ODTH8), deasserted otherwise.
 
     Attributes
     ----------
@@ -138,7 +141,7 @@ class _Steerer(Module):
         DFI phase. The signals should take one of the values from STEER_* to
         select given source.
     """
-    def __init__(self, commands, dfi):
+    def __init__(self, commands, dfi, odt_hold=None):
         ncmd = len(commands)
         nph  = len(dfi.phases)
         self.sel = [Signal(max=ncmd) for i in range(nph)]
@@ -157,7 +160,7 @@ class _Steerer(Module):
             if hasattr(phase, "reset_n"):
                 self.comb += phase.reset_n.eq(1)
             self.comb += phase.cke.eq(Replicate(Signal(reset=1), nranks))
-            if hasattr(phase, "odt"):
+            if hasattr(phase, "odt") and odt_hold is None:
                 # FIXME: add dynamic drive for multi-rank (will be needed for high frequencies)
                 self.comb += phase.odt.eq(Replicate(Signal(reset=1), nranks))
             # Bank and address registers are reset-less: at reset the command (cs_n, ras_n, cas_n,
@@ -195,6 +198,35 @@ class _Steerer(Module):
                 phase.wrdata_en.eq(wrdata_ens[sel])
             ]
 
+        # Dynamic ODT ------------------------------------------------------------------------------
+        # ODT asserted with each WRITE command (on its DFI phase, so with the command's latency
+        # through the PHY) and held for odt_hold DRAM clocks, then deasserted: the DRAM applies
+        # RTT_WR (or RTT_NOM) ODTLon = CWL-2 clocks later for the write burst and its termination
+        # is off for the reads, as required when RTT_NOM/RTT_WR are enabled (the DRAM cannot
+        # terminate and drive at the same time). The controller's WRITE to READ (tWTR) and READ
+        # to WRITE (get_read_to_write_cycles) distances keep RTT off from before the READ preamble
+        # to after the READ postamble.
+        if hasattr(dfi.phases[0], "odt") and odt_hold is not None:
+            assert len(dfi.phases[0].cs_n) == 1, "Dynamic ODT only supports nranks=1."
+            # WRITE commands on the (registered) DFI phases.
+            writes = [~p.cs_n & p.ras_n & ~p.cas_n & ~p.we_n for p in dfi.phases]
+            # ODT DRAM clocks still to assert after the current sys_clk cycle.
+            remaining = Signal(max=odt_hold + 1)
+            for i, phase in enumerate(dfi.phases):
+                odt = (remaining > i)
+                for j in range(max(0, i - odt_hold + 1), i + 1):
+                    odt = odt | writes[j]
+                self.comb += phase.odt.eq(odt)
+            # Next cycle: the longest of the current hold and of the holds started this cycle.
+            candidates = [Mux(remaining > nph, remaining - nph, 0)]
+            for j in range(nph):
+                if j + odt_hold - nph > 0:
+                    candidates.append(Mux(writes[j], j + odt_hold - nph, 0))
+            remaining_next = candidates[0]
+            for c in candidates[1:]:
+                remaining_next = Mux(c > remaining_next, c, remaining_next)
+            self.sync += remaining.eq(remaining_next)
+
 # Read to Write turnaround -------------------------------------------------------------------------
 
 def get_read_to_write_cycles(phy):
@@ -214,7 +246,7 @@ def get_read_to_write_cycles(phy):
 # Multiplexer --------------------------------------------------------------------------------------
 
 class Multiplexer(Module, AutoCSR):
-    """Multplexes requets from BankMachines to DFI
+    """Multiplexes requests from BankMachines to DFI
 
     This module multiplexes requests from BankMachines (and Refresher) and
     connects them to DFI. Refresh commands are coordinated between the Refresher
@@ -254,7 +286,7 @@ class Multiplexer(Module, AutoCSR):
             self.comb += rdcmdphase.eq(rdphase - 1) # Implicit %nphases.
         else:
             rdcmdphase = (rdphase - 1)%nphases
-        if isinstance(rdphase, Signal):
+        if isinstance(wrphase, Signal):
             wrcmdphase = Signal.like(wrphase)
             self.comb += wrcmdphase.eq(wrphase - 1) # Implicit %nphases.
         else:
@@ -264,18 +296,33 @@ class Multiplexer(Module, AutoCSR):
         requests = [bm.cmd for bm in bank_machines]
         self.submodules.choose_cmd = choose_cmd = _CommandChooser(requests)
         self.submodules.choose_req = choose_req = _CommandChooser(requests)
-        if settings.phy.nphases == 1:
+        # RPC DRAM takes one Request Packet at a time (commands and data share DB): a single
+        # command stream is used, as with 1 phase, and the commands are spaced (see tPPD below).
+        rpc        = (settings.phy.memtype == "RPC")
+        single_cmd = (settings.phy.nphases == 1) or rpc
+        # Streaming (settings.read_streaming/write_streaming): consecutive reads/writes of the same
+        # type are issued back to back in the slot the memory gives for it, instead of waiting tCCD.
+        # RPC (Address Streaming): the slot is exactly 2 sys_clk (8 tCK) after the previous
+        # read/write; the PHY sends the command as a Serial Packet and the data directly follow the
+        # previous ones (see litedram.phy.rpc.basephy). A command that misses the slot waits for tCCD.
+        stream_slot = Signal() # A read/write can be issued in this cycle whatever tCCD/tPPD.
+        stream_hold = Signal() # No other command: they would end the stream.
+        if single_cmd:
             # When only 1 phase, use choose_req for all requests
             choose_cmd = choose_req
-            self.comb += choose_req.want_cmds.eq(1)
+            self.comb += choose_req.want_cmds.eq(~stream_hold)
             self.comb += choose_req.want_activates.eq(ras_allowed)
 
         # Command steering -------------------------------------------------------------------------
-        nop = Record(cmd_request_layout(settings.geom.addressbits,
-                                        log2_int(len(bank_machines))))
+        nop = Record(cmd_request_layout(settings.geom.addressbits, len(requests[0].ba)))
         # nop must be 1st
         commands = [nop, choose_cmd.cmd, choose_req.cmd, refresher.cmd]
-        steerer = _Steerer(commands, dfi)
+        odt_hold = None
+        if getattr(settings, "with_dynamic_odt", False):
+            if (settings.phy.memtype != "DDR3") or (settings.phy.nranks != 1):
+                raise NotImplementedError("Dynamic ODT only supports DDR3 with nranks=1.")
+            odt_hold = 6 # ODTH8: ODT high time with WRITE commands (BL8), in DRAM clocks.
+        steerer = _Steerer(commands, dfi, odt_hold=odt_hold)
         self.submodules += steerer
 
         # tRRD timing (Row to Row delay) -----------------------------------------------------------
@@ -293,15 +340,27 @@ class Multiplexer(Module, AutoCSR):
         self.submodules.tccdcon = tccdcon = tXXDController(settings.timing.tCCD)
         self.comb += tccdcon.valid.eq(choose_req.accept() & (choose_req.write() | choose_req.read()))
 
+        # tPPD timing (Request Packet to Request Packet delay, RPC) -------------------------------
+        # A Request Packet is followed by a Serial Packet of 8 tCK: the next Request Packet has to
+        # come after it, whatever the phases of the two commands. After a read/write, tCCD (which
+        # covers the latency, the burst and tBESL for RPC) applies to all the commands.
+        if rpc:
+            tppd = math.ceil((8 + nphases - 1)/nphases)
+            self.submodules.tppdcon = tppdcon = tXXDController(tppd)
+            self.comb += tppdcon.valid.eq(choose_req.accept())
+
         # CAS control ------------------------------------------------------------------------------
-        self.comb += cas_allowed.eq(tccdcon.ready)
+        if rpc:
+            self.comb += cas_allowed.eq(tccdcon.ready & tppdcon.ready)
+        else:
+            self.comb += cas_allowed.eq(tccdcon.ready)
 
         # tWTR timing (Write to Read delay) --------------------------------------------------------
         write_latency = math.ceil(settings.phy.cwl / settings.phy.nphases)
         self.submodules.twtrcon = twtrcon = tXXDController(
             settings.timing.tWTR + write_latency +
             # tCCD must be added since tWTR begins after the transfer is complete
-            settings.timing.tCCD if settings.timing.tCCD is not None else 0)
+            (settings.timing.tCCD if settings.timing.tCCD is not None else 0))
         self.comb += twtrcon.valid.eq(choose_req.accept() & choose_req.write())
 
         # Read/write turnaround --------------------------------------------------------------------
@@ -313,6 +372,52 @@ class Multiplexer(Module, AutoCSR):
             read_available.eq(reduce(or_, reads)),
             write_available.eq(reduce(or_, writes))
         ]
+
+        # Streaming (RPC: Address Streaming) -------------------------------------------------------
+        if rpc:
+            # Defaults from the settings, changeable by software (ex: writes streamed only while
+            # the software knows that full WORDs are written).
+            self._streaming = CSRStorage(fields=[
+                CSRField("reads",  size=1, reset=int(getattr(settings, "read_streaming",  True)),
+                    description="Stream the reads."),
+                CSRField("writes", size=1, reset=int(getattr(settings, "write_streaming", False)),
+                    description="Stream the writes (RPC: full WORDs only)."),
+            ], description="Streaming of consecutive reads/writes (RPC Address Streaming).")
+            stream_reads  = self._streaming.fields.reads
+            stream_writes = self._streaming.fields.writes
+            # Read/write accepted in this cycle, without the chooser's valid (which depends on
+            # want_cmds): request selected by the arbiter and of the type that is wanted.
+            rw_requests = Array(
+                req.valid & ((req.is_read & choose_req.want_reads) | (req.is_write & choose_req.want_writes))
+                for req in requests)
+            rw_accept   = Signal()
+            rw_accept_d = Signal(2)
+            last_write  = Signal()
+            # A stream stays on its rank (each rank has its STB for the Serial Packets).
+            rankbits  = log2_int(settings.phy.nranks)
+            same_rank = Signal(reset=1)
+            if rankbits:
+                rank      = choose_req.arbiter.grant[-rankbits:] # One request per rank*bank.
+                last_rank = Signal(rankbits)
+                self.sync += If(rw_accept, last_rank.eq(rank))
+                self.comb += same_rank.eq(rank == last_rank)
+            self.comb += rw_accept.eq(rw_requests[choose_req.arbiter.grant] & (cas_allowed | stream_slot))
+            self.sync += [
+                rw_accept_d.eq(Cat(rw_accept, rw_accept_d[0])),
+                If(rw_accept, last_write.eq(choose_req.want_writes)),
+            ]
+            stream_en = Signal()
+            self.comb += [
+                If(last_write,
+                    stream_en.eq(stream_writes & choose_req.want_writes),
+                ).Else(
+                    stream_en.eq(stream_reads & choose_req.want_reads),
+                ),
+                stream_slot.eq(rw_accept_d[1] & stream_en & same_rank),
+                # Between the read/write and its slot: only a read/write of the same type (from
+                # registers only: the command paths of the bank machines are long enough).
+                stream_hold.eq((rw_accept_d[0] | rw_accept_d[1]) & stream_en),
+            ]
 
         # Anti Starvation --------------------------------------------------------------------------
 
@@ -340,6 +445,11 @@ class Multiplexer(Module, AutoCSR):
         go_to_refresh = Signal()
         bm_refresh_gnts = [bm.refresh_gnt for bm in bank_machines]
         self.comb += go_to_refresh.eq(reduce(and_, bm_refresh_gnts))
+        if rpc:
+            # The refresh sequence is a Request Packet too: wait for the last command/burst.
+            go_to_refresh_d = go_to_refresh
+            go_to_refresh   = Signal()
+            self.comb += go_to_refresh.eq(go_to_refresh_d & cas_allowed)
 
         # Datapath ---------------------------------------------------------------------------------
         all_rddata = [p.rddata for p in dfi.phases]
@@ -356,12 +466,17 @@ class Multiplexer(Module, AutoCSR):
             r = []
             for i in range(nphases):
                 r.append(steerer.sel[i].eq(STEER_NOP))
+                # With a single command stream on several phases, all the commands go on the
+                # read/write phase.
+                with_cmd_phase = (not single_cmd) or (nphases == 1)
                 if access == "read":
                     r.append(If(i == rdphase,    steerer.sel[i].eq(STEER_REQ)))
-                    r.append(If(i == rdcmdphase, steerer.sel[i].eq(STEER_CMD)))
+                    if with_cmd_phase:
+                        r.append(If(i == rdcmdphase, steerer.sel[i].eq(STEER_CMD)))
                 if access == "write":
                     r.append(If(i == wrphase,    steerer.sel[i].eq(STEER_REQ)))
-                    r.append(If(i == wrcmdphase, steerer.sel[i].eq(STEER_CMD)))
+                    if with_cmd_phase:
+                        r.append(If(i == wrcmdphase, steerer.sel[i].eq(STEER_CMD)))
             return r
 
         # Control FSM ------------------------------------------------------------------------------
@@ -369,8 +484,8 @@ class Multiplexer(Module, AutoCSR):
         fsm.act("READ",
             read_time_en.eq(1),
             choose_req.want_reads.eq(1),
-            If(settings.phy.nphases == 1,
-                choose_req.cmd.ready.eq(cas_allowed & (~choose_req.activate() | ras_allowed))
+            If(single_cmd,
+                choose_req.cmd.ready.eq((cas_allowed | stream_slot) & (~choose_req.activate() | ras_allowed))
             ).Else(
                 choose_cmd.want_cmds.eq(1),
                 choose_cmd.want_activates.eq(ras_allowed),
@@ -391,8 +506,8 @@ class Multiplexer(Module, AutoCSR):
         fsm.act("WRITE",
             write_time_en.eq(1),
             choose_req.want_writes.eq(1),
-            If(settings.phy.nphases == 1,
-                choose_req.cmd.ready.eq(cas_allowed & (~choose_req.activate() | ras_allowed))
+            If(single_cmd,
+                choose_req.cmd.ready.eq((cas_allowed | stream_slot) & (~choose_req.activate() | ras_allowed))
             ).Else(
                 choose_cmd.want_cmds.eq(1),
                 choose_cmd.want_activates.eq(ras_allowed),

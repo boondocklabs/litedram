@@ -283,7 +283,7 @@ class DDR4SPDData(DDR3SPDData):
         }
 
 def parse_spd_hexdump(filename):
-    """Parse data dumped using the `spdread` command in LiteX BIOS
+    """Parse data dumped using the `sdram_spd` command in LiteX BIOS
 
     This will read files in format:
         Memory dump:
@@ -352,6 +352,7 @@ class SDRAMModule:
             tRAS  = None if self.get("tRAS") is None else self.ck_ns_to_cycles(self.get("tRAS")),
             tZQCS = None if self.get("tZQCS") is None else self.ck_ns_to_cycles(self.get("tZQCS")),
             nWR   = self.ck_ns_to_dram_cycles(self.get("tWR")),
+            nCCD  = None if self.get("tCCD") is None else self.ck_ns_to_dram_cycles(self.get("tCCD")),
             tRTP  = None if self.get("tRTP") is None else self.ck_ns_to_cycles(self.get("tRTP")),
         )
         self.timing_settings.fine_refresh_mode = fine_refresh_mode
@@ -440,7 +441,7 @@ class SDRAMModule:
         return clk_period_ns * (1 - frac.num/frac.denom)
 
     @classmethod
-    def from_spd_data(cls, spd_data, clk_freq, fine_refresh_mode=None):
+    def from_spd_data(cls, spd_data, clk_freq, fine_refresh_mode=None, rate=None):
         # set parameters from SPD data based on memory type
         spd_cls = {
             0x0b: DDR3SPDData,
@@ -459,15 +460,18 @@ class SDRAMModule:
             # Save data for runtime verification
             _spd_data = spd_data
 
-        nphases = {
-            "SDR":   1,
-            "DDR":   2,
-            "LPDDR": 2,
-            "DDR2":  2,
-            "DDR3":  4,
-            "DDR4":  4,
-        }[spd.memtype]
-        rate = "1:{}".format(nphases)
+        # Rate of the PHY the module is used with (ex "1:2" on ECP5/Nexus/Gowin DDR3 PHYs), defaults
+        # to the usual rate of the memory type.
+        if rate is None:
+            nphases = {
+                "SDR":   1,
+                "DDR":   2,
+                "LPDDR": 2,
+                "DDR2":  2,
+                "DDR3":  4,
+                "DDR4":  4,
+            }[spd.memtype]
+            rate = "1:{}".format(nphases)
 
         return _SDRAMModule(clk_freq,
             rate              = rate,
@@ -1122,8 +1126,12 @@ class EM6GA16L(RPCModule):
     ncols = 1024
     nrows = 4096  # 64M / 1024 / 16 = 4k
     # timings
+    # Refresh: a refresh command (One Shot Mode, Fast Refresh) burst refreshes all the rows of
+    # the selected banks (100ns per row) and no command is accepted until it is done. The
+    # controller refreshes the 4 banks at once: tRFC is the duration of this burst and tREFI the
+    # period of the bursts (64ms retention, refreshed twice as often).
     technology_timings = _TechnologyTimings(
-        tREFI=64e6/8192,
+        tREFI=64e6/2,
         # It seems that we need to calculate tCCD from tBESL by assuming BC=1, then it is:
         # RL=WL + burst_time + tBESL
         tCCD=(13+1 + 8 + 7, None),
@@ -1133,12 +1141,21 @@ class EM6GA16L(RPCModule):
         tZQCS=(None, 90),
     )
     speedgrade_timings = {
-        # FIXME: we're increasing tWR by 1 sysclk to compensate for long write (assuming max sysclk 200 MHz)
-        # Should we use tRFQSd for tRFC?
-        "1600": _SpeedgradeTimings(tRP=13.75, tRCD=13.75, tWR=15 + 1e9/200e6, tRFC=(3*100, None), tFAW=None, tRAS=35),
-        "1866": _SpeedgradeTimings(tRP=13.91, tRCD=13.91, tWR=15 + 1e9/200e6, tRFC=(3*100, None), tFAW=None, tRAS=34),
+        # tRFC: tRFQSd (3 x 100ns) + 4 banks x 4096 rows x 100ns + exit (tRFQSL, tPXCSL), with 50%
+        # of margin: the 100ns per row are from a timer of the DRAM (no tolerance in the
+        # datasheet) and the DRAM drives DQS/DQS# high while it refreshes. With the nominal
+        # duration, on the CertusPro-NX VVML board with its 2 DRAMs, the first reads after a
+        # refresh had bit errors on the first chip (second chip still busy on the shared DQS).
+        "1600": _SpeedgradeTimings(tRP=13.75, tRCD=13.75, tWR=15, tRFC=(None, 6*4096*100 + 2000), tFAW=None, tRAS=35),
+        "1866": _SpeedgradeTimings(tRP=13.91, tRCD=13.91, tWR=15, tRFC=(None, 6*4096*100 + 2000), tFAW=None, tRAS=34),
     }
     speedgrade_timings["default"] = speedgrade_timings["1600"]
+
+    def __init__(self, *args, **kwargs):
+        RPCModule.__init__(self, *args, **kwargs)
+        # The RPC PHY serializes a write burst (BL=16) over 2 sys_clk cycles: tWR is increased by
+        # 1 sys_clk to compensate.
+        self.timing_settings.tWR += 1
 
 # DDR4 (Chips) -------------------------------------------------------------------------------------
 

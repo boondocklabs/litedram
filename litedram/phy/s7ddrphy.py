@@ -32,9 +32,9 @@ from litedram.phy.dfi import *
 # commands run on MMCM fine phase shift outputs while DQ/DQS/read capture stay on static outputs of
 # the same MMCM, so moving CK against DQ/DQS does the write leveling. Commands cross from sys
 # through falling edge registers, the per-lane write latency is calibrated with the write bitslips
-# and the read side gets per-bit selection (dq_dly_sel). The BIOS (liblitedram's sdram_s7hr.c) scans
-# the CK phase over one tCK with a traffic test (LiteDRAM BIST) and settles in the middle of the
-# longest passing run.
+# and the read side gets per-bit selection (dq_dly_sel). The BIOS (liblitedram's sdram.c,
+# sdram_ckphase_leveling()) scans the CK phase over one tCK with a traffic test (LiteDRAM BIST) and
+# settles in the middle of the longest passing run.
 
 class S7DDRPHYCKPhase(Module, AutoCSR):
     """The MMCM fine phase shift of CK, one step per CSR write (PSCLK = sys).
@@ -154,6 +154,7 @@ class S7DDRPHY(Module, AutoCSR):
         # PHY of a SoC).
         assert memtype in ["DDR2", "DDR3", "DDR4"]
         assert not (memtype == "DDR3" and nphases == 2)
+        assert not (memtype == "DDR4" and nphases == 2)
         if with_ck_phase_shift:
             assert memtype == "DDR3" and nphases == 4 and not with_odelay
             assert ddr_clk is None and not is_rdimm
@@ -296,10 +297,17 @@ class S7DDRPHY(Module, AutoCSR):
             )
 
         # DFI Interface ----------------------------------------------------------------------------
-        self.dfi = dfi = Interface(addressbits, bankbits, nranks, 2*databits, max(4, nphases))
+        self.dfi = dfi = Interface(addressbits, bankbits, nranks, 2*databits, nphases)
         if memtype == "DDR4":
             dfi = Interface(addressbits, bankbits, nranks, 2*databits, nphases)
             self.submodules += DDR4DFIMux(self.dfi, dfi)
+        if nphases < 4:
+            # The serializers below index the DFI with a fixed 8-bit mapping (4 phases) while the
+            # OSERDESE2 only serialize the first 2*nphases bits: pad the DFI internally, the extra
+            # phases stay at their reset values (NOPs) and their read data is not used.
+            dfi_ser = Interface(addressbits, bankbits, nranks, 2*databits, 4)
+            self.comb += [p_i.connect(p_o) for p_i, p_o in zip(dfi.phases, dfi_ser.phases)]
+            dfi = dfi_ser
 
         # # #
 
